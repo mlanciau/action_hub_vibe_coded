@@ -221,3 +221,8 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Vendored dependencies for Cloud Run --no-build deploys
+vendor/
+.env.*
+

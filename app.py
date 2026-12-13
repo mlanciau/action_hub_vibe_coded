@@ -5,18 +5,44 @@ import os
 import re
 import threading
 import time
+import uuid
 from collections import deque
 from datetime import datetime, timezone
 from typing import Any, Callable
 
-from flask import Flask, jsonify, render_template, request
+from flask import Flask, jsonify, redirect, render_template, request
 from google.api_core.exceptions import GoogleAPICallError
 from google.auth.exceptions import GoogleAuthError
 from google.cloud import bigquery
+from werkzeug.exceptions import RequestEntityTooLarge
+
+from query_actions import (
+    BQ_INSERT_CHUNK_SIZE,
+    MAX_CACHED_ROWS_PER_BATCH,
+    QUERY_BATCH_ACTION_NAME,
+    QUERY_RESULT_ACTIONS,
+    QUERY_STREAM_ACTION_NAME,
+    DownloadFetcher,
+    QueryActionError,
+    RecentBatchStore,
+    build_batch_and_row_records,
+    extract_query_result,
+    get_allowed_looker_hosts,
+    get_max_query_rows,
+    get_query_batch_form_fields,
+    serialize_bq_row,
+    validate_query_batch_form_params,
+)
 
 
 ACTION_NAME = "bigquery_cell_capture"
 QUERY_ACTION_NAME = "bigquery_query_sql_capture"
+ALL_ACTION_NAMES = (
+    ACTION_NAME,
+    QUERY_ACTION_NAME,
+    QUERY_BATCH_ACTION_NAME,
+    QUERY_STREAM_ACTION_NAME,
+)
 CATEGORY_OPTIONS = (
     ("review", "Review"),
     ("follow_up", "Follow up"),
@@ -24,17 +50,21 @@ CATEGORY_OPTIONS = (
 )
 _SENSITIVE_LOG_KEY_PATTERN = re.compile(
     r"authorization|cookie|token|secret|password|credential|state|csrf|"
-    r"private[_-]?key|api[_-]?key|client[_-]?assertion|jwt|signature",
+    r"private[_-]?key|api[_-]?key|client[_-]?assertion|jwt|signature|"
+    r"download[_-]?url|state[_-]?url|async[_-]?callback[_-]?url",
     re.IGNORECASE,
 )
 _REDACTED_LOG_VALUE = "[REDACTED]"
 _MAX_LOG_PAYLOAD_BYTES = 180 * 1024
-_PUBLIC_READ_ENDPOINTS = frozenset({"health", "docs", "openapi_spec", "static"})
+_MAX_REQUEST_BODY_BYTES = 16 * 1024 * 1024
+_PUBLIC_READ_ENDPOINTS = frozenset({"index", "health", "docs", "openapi_spec", "static"})
 _ALLOWED_HTTP_METHODS = frozenset({"GET", "HEAD", "POST"})
 _PROJECT_ID_PATTERN = re.compile(r"^[A-Za-z0-9.:-]{1,128}$")
 _BQ_IDENTIFIER_PATTERN = re.compile(r"^[A-Za-z0-9_]{1,1024}$")
 _DEFAULT_RATE_LIMIT_PER_MINUTE = 120
 _RATE_LIMIT_WINDOW_SECONDS = 60.0
+_MAX_BQ_LIST_BATCHES = 200
+_MAX_BQ_LIST_ROWS_SCAN = 5000
 
 BigQueryClientFactory = Callable[[str], Any]
 
@@ -133,14 +163,81 @@ def _log_looker_request(
     )
 
 
+def _validate_bq_destination(
+    settings: dict[str, Any], keys: tuple[str, ...]
+) -> tuple[dict[str, str] | None, str | None]:
+    destination: dict[str, str] = {}
+    for key in keys:
+        value = settings.get(key)
+        if not isinstance(value, str) or not value.strip():
+            return None, f"Missing required action setting: {key}."
+        trimmed = value.strip()
+        pattern = _PROJECT_ID_PATTERN if key == "project_id" else _BQ_IDENTIFIER_PATTERN
+        if not pattern.fullmatch(trimmed):
+            return None, f"Invalid BigQuery identifier for {key}."
+        destination[key] = trimmed
+    return destination, None
+
+
+def _get_default_inspector_tables() -> dict[str, str] | None:
+    project_id = os.environ.get("DEFAULT_BQ_PROJECT", "").strip()
+    dataset_id = os.environ.get("DEFAULT_BQ_DATASET", "").strip()
+    batches_table = os.environ.get("DEFAULT_BQ_BATCHES_TABLE", "").strip()
+    rows_table = os.environ.get("DEFAULT_BQ_ROWS_TABLE", "").strip()
+    if not (project_id and dataset_id and batches_table and rows_table):
+        return None
+    if not _PROJECT_ID_PATTERN.fullmatch(project_id):
+        return None
+    if not all(
+        _BQ_IDENTIFIER_PATTERN.fullmatch(v)
+        for v in (dataset_id, batches_table, rows_table)
+    ):
+        return None
+    return {
+        "project_id": project_id,
+        "batches_table": f"{project_id}.{dataset_id}.{batches_table}",
+        "rows_table": f"{project_id}.{dataset_id}.{rows_table}",
+    }
+
+
+def _parse_optional_scalar(raw: Any, label: str, max_len: int = 320) -> tuple[str | None, str | None]:
+    if raw is None:
+        return None, None
+    if isinstance(raw, str):
+        trimmed = raw.strip()
+        if len(trimmed) > max_len:
+            return None, f"{label} exceeds maximum length."
+        return (trimmed or None), None
+    if isinstance(raw, int) and not isinstance(raw, bool):
+        return str(raw), None
+    return None, f"{label} must be text."
+
+
+def _parse_request_json() -> Any:
+    payload = request.get_json(silent=True)
+    if payload is not None:
+        return payload
+    raw = request.get_data(cache=False, as_text=True)
+    if not raw or not raw.strip():
+        return None
+    try:
+        return json.loads(raw)
+    except json.JSONDecodeError:
+        return None
+
+
 def create_app(
     bigquery_client_factory: BigQueryClientFactory | None = None,
     rate_limit_per_minute: int | None = None,
+    download_fetcher: DownloadFetcher | None = None,
 ) -> Flask:
     app = Flask(__name__)
+    app.config["MAX_CONTENT_LENGTH"] = _MAX_REQUEST_BODY_BYTES
     client_factory = bigquery_client_factory or (
         lambda project_id: bigquery.Client(project=project_id)
     )
+    recent_batches = RecentBatchStore()
+
     configured_limit = rate_limit_per_minute
     if configured_limit is None:
         try:
@@ -155,6 +252,10 @@ def create_app(
         max_requests=configured_limit,
         window_seconds=_RATE_LIMIT_WINDOW_SECONDS,
     )
+
+    @app.errorhandler(RequestEntityTooLarge)
+    def handle_too_large(_exc):
+        return looker_response(False, "Request payload exceeds 16 MiB limit.", 413)
 
     @app.after_request
     def apply_security_headers(response):
@@ -207,6 +308,10 @@ def create_app(
             return jsonify({"error": "Unauthorized."}), 401
         return None
 
+    @app.get("/")
+    def index():
+        return redirect("/docs", code=302)
+
     @app.get("/health")
     def health():
         return jsonify({"status": "ok"})
@@ -219,6 +324,110 @@ def create_app(
     def openapi_spec():
         return jsonify(build_openapi_spec())
 
+    @app.get("/api/batches")
+    def list_batches():
+        raw_limit = request.args.get("limit", "25")
+        try:
+            limit = max(1, min(int(raw_limit), 100))
+        except ValueError:
+            return jsonify({"error": "limit must be an integer."}), 400
+
+        merged: dict[str, dict[str, Any]] = {}
+        for batch in recent_batches.list_batches():
+            entry = dict(batch)
+            entry["source"] = "memory"
+            merged[str(entry["batch_id"])] = entry
+
+        bq_warning: str | None = None
+        tables = _get_default_inspector_tables()
+        if tables is not None:
+            try:
+                client = client_factory(tables["project_id"])
+                for row in client.list_rows(
+                    tables["batches_table"], max_results=_MAX_BQ_LIST_BATCHES
+                ):
+                    entry = serialize_bq_row(row)
+                    bid = str(entry.get("batch_id") or "")
+                    if not bid:
+                        continue
+                    entry["source"] = "bigquery"
+                    merged[bid] = entry
+            except (GoogleAPICallError, GoogleAuthError):
+                app.logger.exception("Failed to list query action batches from BigQuery.")
+                bq_warning = (
+                    "Could not read persisted batches from BigQuery; "
+                    "showing in-memory entries only."
+                )
+
+        ordered = sorted(
+            merged.values(),
+            key=lambda b: str(b.get("executed_at") or ""),
+            reverse=True,
+        )
+        return jsonify(
+            {
+                "batches": ordered[:limit],
+                "total": len(ordered),
+                "bq_configured": tables is not None,
+                "bq_warning": bq_warning,
+            }
+        )
+
+    @app.get("/api/batches/<batch_id>")
+    def get_batch_detail(batch_id: str):
+        try:
+            normalized_id = str(uuid.UUID(batch_id))
+        except ValueError:
+            return jsonify({"error": "batch_id must be a valid UUID."}), 400
+
+        cached_batch, cached_rows = recent_batches.get_batch(normalized_id)
+        if cached_batch is not None and cached_rows is not None:
+            return jsonify(
+                {
+                    "batch": {**cached_batch, "source": "memory"},
+                    "rows": cached_rows,
+                    "rows_preview_limit": MAX_CACHED_ROWS_PER_BATCH,
+                    "source": "memory",
+                }
+            )
+
+        tables = _get_default_inspector_tables()
+        if tables is None:
+            return jsonify({"error": "Batch not found."}), 404
+
+        try:
+            client = client_factory(tables["project_id"])
+            found_batch: dict[str, Any] | None = None
+            for row in client.list_rows(
+                tables["batches_table"], max_results=_MAX_BQ_LIST_BATCHES
+            ):
+                entry = serialize_bq_row(row)
+                if str(entry.get("batch_id")) == normalized_id:
+                    found_batch = {**entry, "source": "bigquery"}
+                    break
+            if found_batch is None:
+                return jsonify({"error": "Batch not found."}), 404
+
+            matched_rows: list[dict[str, Any]] = []
+            for row in client.list_rows(
+                tables["rows_table"], max_results=_MAX_BQ_LIST_ROWS_SCAN
+            ):
+                entry = serialize_bq_row(row)
+                if str(entry.get("batch_id")) == normalized_id:
+                    matched_rows.append(entry)
+            matched_rows.sort(key=lambda r: int(r.get("row_index") or 0))
+            return jsonify(
+                {
+                    "batch": found_batch,
+                    "rows": matched_rows[:MAX_CACHED_ROWS_PER_BATCH],
+                    "rows_preview_limit": MAX_CACHED_ROWS_PER_BATCH,
+                    "source": "bigquery",
+                }
+            )
+        except (GoogleAPICallError, GoogleAuthError):
+            app.logger.exception("Failed to fetch batch %s from BigQuery.", normalized_id)
+            return jsonify({"error": "Failed to read batch from BigQuery."}), 502
+
     @app.post("/")
     def list_actions():
         base_url = os.environ.get("ACTION_HUB_BASE_URL", "").rstrip("/")
@@ -226,7 +435,7 @@ def create_app(
             app.logger.error("ACTION_HUB_BASE_URL is not configured.")
             return jsonify({"error": "Action Hub URL is not configured."}), 503
 
-        params = [
+        legacy_params = [
             {
                 "name": "project_id",
                 "label": "BigQuery project ID",
@@ -260,10 +469,62 @@ def create_app(
         ]
         shared_action_settings = {
             "form_url": f"{base_url}/actions/{ACTION_NAME}/form",
-            "params": params,
+            "params": legacy_params,
             "supported_download_settings": ["push"],
             "uses_oauth": False,
         }
+
+        query_result_params = [
+            {
+                "name": "project_id",
+                "label": "BigQuery project ID",
+                "description": "Google Cloud project containing the destination tables.",
+                "required": True,
+                "sensitive": False,
+                "user_attribute_name": None,
+            },
+            {
+                "name": "dataset_id",
+                "label": "BigQuery dataset ID",
+                "description": "Dataset containing the batches and rows tables.",
+                "required": True,
+                "sensitive": False,
+                "user_attribute_name": None,
+            },
+            {
+                "name": "batches_table_id",
+                "label": "Batches table ID",
+                "description": "Table storing one summary row per query action execution.",
+                "required": True,
+                "sensitive": False,
+                "user_attribute_name": None,
+            },
+            {
+                "name": "rows_table_id",
+                "label": "Rows table ID",
+                "description": "Table storing one row per returned query result row.",
+                "required": True,
+                "sensitive": False,
+                "user_attribute_name": None,
+            },
+            {
+                "name": "actor_email",
+                "label": "Actor email",
+                "description": "Mapped to Looker's built-in email user attribute.",
+                "required": False,
+                "sensitive": False,
+                "user_attribute_name": "email",
+            },
+            {
+                "name": "actor_id",
+                "label": "Actor Looker ID",
+                "description": "Mapped to Looker's built-in id user attribute.",
+                "required": False,
+                "sensitive": False,
+                "user_attribute_name": "id",
+            },
+        ]
+
         return jsonify(
             {
                 "label": os.environ.get("ACTION_HUB_LABEL", "BigQuery Cell Actions"),
@@ -294,32 +555,198 @@ def create_app(
                         "url": f"{base_url}/actions/{QUERY_ACTION_NAME}/execute",
                         "form_url": f"{base_url}/actions/{QUERY_ACTION_NAME}/form",
                     },
+                    {
+                        "name": QUERY_BATCH_ACTION_NAME,
+                        "label": "Send Query Results to BigQuery",
+                        "description": (
+                            "Send Looker query result rows and interactive form "
+                            "inputs to BigQuery (push delivery)."
+                        ),
+                        "supported_action_types": ["query"],
+                        "supported_formats": ["json_detail", "json", "csv"],
+                        "supported_formattings": ["formatted", "unformatted"],
+                        "supported_visualization_formattings": ["apply", "noapply"],
+                        "supported_download_settings": ["push"],
+                        "required_fields": [],
+                        "uses_oauth": False,
+                        "params": query_result_params,
+                        "url": f"{base_url}/actions/{QUERY_BATCH_ACTION_NAME}/execute",
+                        "form_url": f"{base_url}/actions/{QUERY_BATCH_ACTION_NAME}/form",
+                    },
+                    {
+                        "name": QUERY_STREAM_ACTION_NAME,
+                        "label": "Send All Results to BigQuery (Streaming)",
+                        "description": (
+                            "Fetch Looker query results via a one-time download URL "
+                            "(supports All Results) and write rows to BigQuery."
+                        ),
+                        "supported_action_types": ["query"],
+                        "supported_formats": ["csv", "json", "json_detail"],
+                        "supported_formattings": ["formatted", "unformatted"],
+                        "supported_visualization_formattings": ["apply", "noapply"],
+                        "supported_download_settings": ["url"],
+                        "required_fields": [],
+                        "uses_oauth": False,
+                        "params": query_result_params,
+                        "url": f"{base_url}/actions/{QUERY_STREAM_ACTION_NAME}/execute",
+                        "form_url": f"{base_url}/actions/{QUERY_STREAM_ACTION_NAME}/form",
+                    },
                 ],
             }
         )
 
     @app.post("/actions/<action_name>/form")
     def action_form(action_name: str):
-        if action_name not in {ACTION_NAME, QUERY_ACTION_NAME}:
+        if action_name not in ALL_ACTION_NAMES:
             return jsonify({"error": "Unknown action."}), 404
-        payload = request.get_json(silent=True)
+        payload = _parse_request_json()
         _log_looker_request(app, action_name, "form", payload)
         if not isinstance(payload, dict):
             payload = {}
         form_params = payload.get("form_params", {})
         if not isinstance(form_params, dict):
             form_params = {}
+        if action_name in QUERY_RESULT_ACTIONS:
+            return jsonify({"fields": get_query_batch_form_fields(form_params)})
         return jsonify({"fields": get_form_fields(form_params)})
+
+    def _execute_query_result_action(action_name: str, payload: dict[str, Any]):
+        if payload.get("type") != "query":
+            return looker_response(
+                False, "This action only supports query payloads.", 400
+            )
+
+        try:
+            cleaned_form = validate_query_batch_form_params(payload.get("form_params"))
+        except QueryActionError as exc:
+            return looker_response(
+                False, exc.message, exc.status_code, exc.validation_errors
+            )
+
+        settings = payload.get("data")
+        if not isinstance(settings, dict):
+            return looker_response(False, "Action settings are missing.", 400)
+
+        destination, dest_err = _validate_bq_destination(
+            settings, ("project_id", "dataset_id", "batches_table_id", "rows_table_id")
+        )
+        if dest_err or destination is None:
+            return looker_response(False, dest_err or "Invalid destination.", 400)
+
+        actor_email, email_err = _parse_optional_scalar(
+            settings.get("actor_email"), "Actor email"
+        )
+        if email_err:
+            return looker_response(False, email_err, 400)
+        actor_id, id_err = _parse_optional_scalar(
+            settings.get("actor_id"), "Actor Looker ID"
+        )
+        if id_err:
+            return looker_response(False, id_err, 400)
+
+        try:
+            parsed, delivery_mode = extract_query_result(
+                payload,
+                require_download_url=(action_name == QUERY_STREAM_ACTION_NAME),
+                allowed_hosts=get_allowed_looker_hosts(),
+                download_fetcher=download_fetcher,
+            )
+        except QueryActionError as exc:
+            return looker_response(
+                False, exc.message, exc.status_code, exc.validation_errors
+            )
+
+        batch_record, row_records = build_batch_and_row_records(
+            action_name=action_name,
+            delivery_mode=delivery_mode,
+            parsed=parsed,
+            form_params=cleaned_form,
+            payload=payload,
+            actor_email=actor_email,
+            actor_id=actor_id,
+            looker_instance=request.headers.get("X-Looker-Instance"),
+            max_rows=get_max_query_rows(),
+        )
+
+        batches_table = (
+            f"{destination['project_id']}."
+            f"{destination['dataset_id']}."
+            f"{destination['batches_table_id']}"
+        )
+        rows_table = (
+            f"{destination['project_id']}."
+            f"{destination['dataset_id']}."
+            f"{destination['rows_table_id']}"
+        )
+
+        try:
+            client = client_factory(destination["project_id"])
+            inserted_so_far = 0
+            for start in range(0, len(row_records), BQ_INSERT_CHUNK_SIZE):
+                chunk = row_records[start : start + BQ_INSERT_CHUNK_SIZE]
+                row_errors = client.insert_rows_json(rows_table, chunk)
+                if row_errors:
+                    app.logger.error("BigQuery rejected query rows: %s", row_errors)
+                    if inserted_so_far > 0:
+                        batch_record["status"] = "partial"
+                        batch_record["rows_inserted"] = inserted_so_far
+                        try:
+                            client.insert_rows_json(batches_table, [batch_record])
+                        except (GoogleAPICallError, GoogleAuthError):
+                            app.logger.exception("Failed to write partial batch record.")
+                    return looker_response(
+                        False,
+                        "BigQuery rejected one or more query result rows. "
+                        "Check the destination table schema and permissions.",
+                        502,
+                    )
+                inserted_so_far += len(chunk)
+
+            batch_errors = client.insert_rows_json(batches_table, [batch_record])
+            if batch_errors:
+                app.logger.error("BigQuery rejected batch summary row: %s", batch_errors)
+                return looker_response(
+                    False,
+                    "BigQuery rejected the batch summary row. "
+                    "Check the destination table schema and permissions.",
+                    502,
+                )
+        except (GoogleAPICallError, GoogleAuthError):
+            app.logger.exception("BigQuery write failed for query action.")
+            return looker_response(
+                False,
+                "BigQuery write failed. Check the service credentials, permissions, "
+                "and destination table schemas.",
+                502,
+            )
+
+        recent_batches.record(batch_record, row_records)
+        short_id = batch_record["batch_id"][:8]
+        if batch_record["rows_truncated"]:
+            msg = (
+                f"Saved batch {short_id}: {batch_record['rows_inserted']} of "
+                f"{batch_record['row_count']} rows (truncated to demo cap) "
+                f"via {delivery_mode} ({parsed.attachment_format})."
+            )
+        else:
+            msg = (
+                f"Saved batch {short_id}: {batch_record['rows_inserted']} row(s) "
+                f"to BigQuery via {delivery_mode} ({parsed.attachment_format})."
+            )
+        return looker_response(True, msg, 200)
 
     @app.post("/actions/<action_name>/execute")
     def execute_action(action_name: str):
-        if action_name not in {ACTION_NAME, QUERY_ACTION_NAME}:
+        if action_name not in ALL_ACTION_NAMES:
             return jsonify({"error": "Unknown action."}), 404
 
-        payload = request.get_json(silent=True)
+        payload = _parse_request_json()
         _log_looker_request(app, action_name, "execute", payload)
         if not isinstance(payload, dict):
             return looker_response(False, "Request body must be a JSON object.", 400)
+
+        if action_name in QUERY_RESULT_ACTIONS:
+            return _execute_query_result_action(action_name, payload)
 
         field_value = None
         generated_sql = None
@@ -378,36 +805,17 @@ def create_app(
         settings = payload.get("data")
         if not isinstance(settings, dict):
             return looker_response(False, "Action settings are missing.", 400)
-        destination: dict[str, str] = {}
-        for key in ("project_id", "dataset_id", "table_id"):
-            value = settings.get(key)
-            if not isinstance(value, str) or not value.strip():
-                return looker_response(
-                    False,
-                    f"Missing required action setting: {key}.",
-                    400,
-                )
-            trimmed = value.strip()
-            pattern = (
-                _PROJECT_ID_PATTERN if key == "project_id" else _BQ_IDENTIFIER_PATTERN
-            )
-            if not pattern.fullmatch(trimmed):
-                return looker_response(
-                    False,
-                    f"Invalid BigQuery identifier for {key}.",
-                    400,
-                )
-            destination[key] = trimmed
+        destination, dest_err = _validate_bq_destination(
+            settings, ("project_id", "dataset_id", "table_id")
+        )
+        if dest_err or destination is None:
+            return looker_response(False, dest_err or "Invalid destination.", 400)
 
-        raw_user_id = settings.get("looker_user_id")
-        if raw_user_id is None:
-            looker_user_id = None
-        elif isinstance(raw_user_id, str):
-            looker_user_id = raw_user_id.strip() or None
-        elif isinstance(raw_user_id, int) and not isinstance(raw_user_id, bool):
-            looker_user_id = str(raw_user_id)
-        else:
-            return looker_response(False, "Looker user ID must be text.", 400)
+        looker_user_id, user_err = _parse_optional_scalar(
+            settings.get("looker_user_id"), "Looker user ID"
+        )
+        if user_err:
+            return looker_response(False, user_err, 400)
 
         row = build_row(
             field_value=field_value,
@@ -554,11 +962,11 @@ def build_openapi_spec() -> dict[str, Any]:
     return {
         "openapi": "3.0.3",
         "info": {
-            "title": "Looker BigQuery Cell Action Hub",
-            "version": "1.0.0",
+            "title": "Looker BigQuery Action Hub",
+            "version": "1.1.0",
             "description": (
-                "Looker Action Hub API for saving cell values and Explore SQL "
-                "queries to BigQuery."
+                "Looker Action Hub API for saving cell values, Explore SQL, and "
+                "full query result batches (push and streaming URL) to BigQuery."
             ),
         },
         "components": {
@@ -586,11 +994,15 @@ def build_openapi_spec() -> dict[str, Any]:
             },
             "/docs": {
                 "get": {
-                    "summary": "Interactive API documentation and query tester UI.",
+                    "summary": "Interactive API docs, action tester, and live batch inspector.",
                     "responses": {"200": {"description": "HTML documentation UI."}},
                 }
             },
             "/": {
+                "get": {
+                    "summary": "Redirect browsers to /docs.",
+                    "responses": {"302": {"description": "Redirect to /docs."}},
+                },
                 "post": {
                     "summary": "Discover available Looker integrations and parameters.",
                     "security": token_security,
@@ -598,14 +1010,49 @@ def build_openapi_spec() -> dict[str, Any]:
                         "200": {"description": "Looker Action Hub integration list."},
                         "401": {"description": "Unauthorized."},
                     },
+                },
+            },
+            "/api/batches": {
+                "get": {
+                    "summary": "List recent query action batches (live cache merged with BigQuery).",
+                    "security": token_security,
+                    "parameters": [
+                        {
+                            "name": "limit",
+                            "in": "query",
+                            "required": False,
+                            "schema": {"type": "integer", "minimum": 1, "maximum": 100, "default": 25},
+                        }
+                    ],
+                    "responses": {
+                        "200": {"description": "Recent query action batches."},
+                        "401": {"description": "Unauthorized."},
+                    },
+                }
+            },
+            "/api/batches/{batch_id}": {
+                "get": {
+                    "summary": "Get a query action batch summary and preview of its saved rows.",
+                    "security": token_security,
+                    "parameters": [
+                        {
+                            "name": "batch_id",
+                            "in": "path",
+                            "required": True,
+                            "schema": {"type": "string", "format": "uuid"},
+                        }
+                    ],
+                    "responses": {
+                        "200": {"description": "Batch summary and rows preview."},
+                        "400": {"description": "Invalid batch_id UUID."},
+                        "401": {"description": "Unauthorized."},
+                        "404": {"description": "Batch not found."},
+                    },
                 }
             },
             "/actions/{action_name}/form": {
                 "post": {
-                    "summary": (
-                        "Return dynamic Looker form fields for bigquery_cell_capture "
-                        "or bigquery_query_sql_capture."
-                    ),
+                    "summary": "Return dynamic Looker form fields for the given action.",
                     "security": token_security,
                     "parameters": [
                         {
@@ -614,7 +1061,7 @@ def build_openapi_spec() -> dict[str, Any]:
                             "required": True,
                             "schema": {
                                 "type": "string",
-                                "enum": [ACTION_NAME, QUERY_ACTION_NAME],
+                                "enum": list(ALL_ACTION_NAMES),
                             },
                         }
                     ],
@@ -627,10 +1074,7 @@ def build_openapi_spec() -> dict[str, Any]:
             },
             "/actions/{action_name}/execute": {
                 "post": {
-                    "summary": (
-                        "Execute bigquery_cell_capture or bigquery_query_sql_capture "
-                        "and insert a row into BigQuery."
-                    ),
+                    "summary": "Execute a Looker cell or query action and write to BigQuery.",
                     "security": token_security,
                     "parameters": [
                         {
@@ -639,16 +1083,17 @@ def build_openapi_spec() -> dict[str, Any]:
                             "required": True,
                             "schema": {
                                 "type": "string",
-                                "enum": [ACTION_NAME, QUERY_ACTION_NAME],
+                                "enum": list(ALL_ACTION_NAMES),
                             },
                         }
                     ],
                     "responses": {
-                        "200": {"description": "Row inserted into BigQuery."},
+                        "200": {"description": "Action executed and written to BigQuery."},
                         "400": {"description": "Invalid Looker payload or form data."},
                         "401": {"description": "Unauthorized."},
                         "404": {"description": "Unknown action."},
-                        "502": {"description": "BigQuery write failed."},
+                        "413": {"description": "Payload or download exceeds size limit."},
+                        "502": {"description": "BigQuery write or Looker download failed."},
                     },
                 }
             },

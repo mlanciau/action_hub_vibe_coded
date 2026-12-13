@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Looker BigQuery Action Hub — Docs &amp; Query Tester</title>
+  <title>Looker BigQuery Action Hub — Docs, Tester &amp; Inspector</title>
   <link rel="stylesheet" href="/static/docs.css">
   <script src="/static/docs.js" defer></script>
 </head>
@@ -12,9 +12,10 @@
     <div class="container topbar-inner">
       <div>
         <h1>Looker BigQuery Action Hub</h1>
-        <p class="subtitle">Interactive API documentation &amp; query tester for Looker Action Hub</p>
+        <p class="subtitle">Cell &amp; Query Action Hub — interactive tester, live batch inspector, and API reference</p>
       </div>
       <div class="topbar-links">
+        <a class="pill-link" href="#inspector">Live Inspector</a>
         <a class="pill-link" href="/health" target="_blank" rel="noopener noreferrer">GET /health</a>
         <a class="pill-link" href="/openapi.json" target="_blank" rel="noopener noreferrer">GET /openapi.json</a>
       </div>
@@ -28,7 +29,7 @@
         <span id="healthBadge" class="badge badge-neutral">Health: not checked</span>
       </div>
       <p class="hint">
-        Action Hub endpoints require <code>Authorization: Token token="..."</code>. The token stays in browser memory only and is never persisted to storage.
+        Action Hub and inspector endpoints require <code>Authorization: Token token="..."</code>. The token stays in browser memory only and is never persisted.
       </p>
       <div class="row">
         <div class="field grow">
@@ -52,18 +53,84 @@
       </div>
     </section>
 
+    <section id="inspector" class="card">
+      <div class="card-header">
+        <h2>2. Live Query Action Inspector</h2>
+        <div class="actions-inline">
+          <span id="inspectorBadge" class="badge badge-neutral">Enter token to load</span>
+          <label class="checkbox-label">
+            <input id="autoRefreshToggle" type="checkbox">
+            <span>Auto-refresh (5s)</span>
+          </label>
+          <button id="refreshBatchesBtn" type="button" class="btn btn-primary">Refresh Batches</button>
+        </div>
+      </div>
+      <p class="hint">
+        Shows recent <code>bigquery_query_batch_action</code> and <code>bigquery_query_stream_action</code> deliveries.
+        New runs appear immediately from the live cache and transition to <code>bigquery</code> once flushed from the streaming buffer.
+      </p>
+      <div id="inspectorWarning" class="notice notice-warn hidden"></div>
+      <div class="table-wrap">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>Executed (UTC)</th>
+              <th>Batch</th>
+              <th>Action</th>
+              <th>Mode</th>
+              <th>Action Type</th>
+              <th>Title / Explore</th>
+              <th>Format</th>
+              <th>Rows</th>
+              <th>Actor</th>
+              <th>Source</th>
+            </tr>
+          </thead>
+          <tbody id="batchesTableBody">
+            <tr>
+              <td colspan="10" class="empty-cell">Paste your token above and click Refresh Batches.</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div id="batchDetailWrap" class="detail-panel hidden">
+        <div class="card-header">
+          <h3 id="batchDetailTitle">Batch Details</h3>
+          <span id="batchDetailSource" class="badge badge-info"></span>
+        </div>
+        <div class="grid-2">
+          <div>
+            <div class="output-meta"><span class="meta-title">Metadata &amp; Form Params</span></div>
+            <pre id="batchMetaOutput" class="code-block code-block-sm"></pre>
+          </div>
+          <div>
+            <div class="output-meta"><span class="meta-title">Generated SQL</span></div>
+            <pre id="batchSqlOutput" class="code-block code-block-sm"></pre>
+          </div>
+        </div>
+        <div class="output-meta">
+          <span class="meta-title">Saved Rows Preview</span>
+          <span id="batchRowsMeta" class="meta-text"></span>
+        </div>
+        <div id="batchRowsTableWrap" class="table-wrap"></div>
+      </div>
+    </section>
+
     <section class="card">
       <div class="card-header">
-        <h2>2. Interactive Query &amp; Cell Tester</h2>
-        <span id="modeBadge" class="badge badge-info">Query SQL Action</span>
+        <h2>3. Interactive Action Tester</h2>
+        <span id="modeBadge" class="badge badge-info">Query Batch Action</span>
       </div>
 
       <div class="grid-2">
         <div class="field">
           <label for="actionSelect">Action</label>
           <select id="actionSelect">
-            <option value="bigquery_query_sql_capture">Save Explore SQL to BigQuery (bigquery_query_sql_capture)</option>
-            <option value="bigquery_cell_capture">Save cell to BigQuery (bigquery_cell_capture)</option>
+            <option value="bigquery_query_batch_action">Send Query Results to BigQuery (push)</option>
+            <option value="bigquery_query_stream_action">Send All Results to BigQuery (streaming URL)</option>
+            <option value="bigquery_query_sql_capture">Save Explore SQL to BigQuery (legacy)</option>
+            <option value="bigquery_cell_capture">Save cell to BigQuery (legacy)</option>
           </select>
         </div>
         <div class="field">
@@ -72,7 +139,7 @@
         </div>
       </div>
 
-      <div class="grid-4">
+      <div id="legacyDestSection" class="grid-4 hidden">
         <div class="field">
           <label for="projectIdInput">BigQuery project_id</label>
           <input id="projectIdInput" type="text" placeholder="mlanciau-looker-project">
@@ -86,12 +153,64 @@
           <input id="tableIdInput" type="text" placeholder="writeback_table_mlanciau">
         </div>
         <div class="field">
-          <label for="userIdInput">looker_user_id (optional in test)</label>
+          <label for="userIdInput">looker_user_id (optional)</label>
           <input id="userIdInput" type="text" placeholder="1">
         </div>
       </div>
 
-      <div id="queryFieldsSection" class="field">
+      <div id="batchDestSection">
+        <div class="grid-4">
+          <div class="field">
+            <label for="batchProjectInput">BigQuery project_id</label>
+            <input id="batchProjectInput" type="text" placeholder="mlanciau-looker-project">
+          </div>
+          <div class="field">
+            <label for="batchDatasetInput">BigQuery dataset_id</label>
+            <input id="batchDatasetInput" type="text" placeholder="writeback">
+          </div>
+          <div class="field">
+            <label for="batchesTableInput">batches_table_id</label>
+            <input id="batchesTableInput" type="text" placeholder="query_action_batches">
+          </div>
+          <div class="field">
+            <label for="rowsTableInput">rows_table_id</label>
+            <input id="rowsTableInput" type="text" placeholder="query_action_rows">
+          </div>
+        </div>
+        <div class="grid-2">
+          <div class="field">
+            <label for="actorEmailInput">actor_email (optional)</label>
+            <input id="actorEmailInput" type="text" placeholder="user@example.com">
+          </div>
+          <div class="field">
+            <label for="actorIdInput">actor_id (optional)</label>
+            <input id="actorIdInput" type="text" placeholder="1">
+          </div>
+        </div>
+      </div>
+
+      <div id="batchPushSection" class="field">
+        <div class="label-row">
+          <label for="batchFormatSelect">Attachment Format &amp; Payload</label>
+          <div class="actions-inline">
+            <select id="batchFormatSelect" class="select-compact">
+              <option value="json_detail">json_detail</option>
+              <option value="json">json</option>
+              <option value="csv">csv</option>
+            </select>
+            <button id="sampleBatchBtn" type="button" class="btn btn-link">Load sample rows</button>
+          </div>
+        </div>
+        <textarea id="batchAttachmentInput" rows="8" spellcheck="false"></textarea>
+      </div>
+
+      <div id="batchStreamSection" class="field hidden">
+        <label for="downloadUrlInput">Looker one-time <code>scheduled_plan.download_url</code> (HTTPS, allowlisted host)</label>
+        <input id="downloadUrlInput" type="text" placeholder="https://your-instance.looker.app/downloads/...">
+        <p class="hint">In Looker, trigger this action from a Look/Explore Send modal so Looker generates a real one-time download URL.</p>
+      </div>
+
+      <div id="queryFieldsSection" class="field hidden">
         <div class="label-row">
           <label for="sqlInput">Generated SQL (<code>attachment.data.sql</code>)</label>
           <button id="sampleQueryBtn" type="button" class="btn btn-link">Load sample query</button>
@@ -104,7 +223,51 @@
         <input id="cellValueInput" type="text" placeholder="customer-42">
       </div>
 
-      <div class="grid-2">
+      <div id="batchFormSection">
+        <div class="grid-3">
+          <div class="field">
+            <label for="actionTypeSelect">Form: Action type (interactive)</label>
+            <select id="actionTypeSelect">
+              <option value="flag_for_review">Flag rows for review</option>
+              <option value="launch_campaign">Add to campaign / audience</option>
+              <option value="approve_batch">Approve batch</option>
+              <option value="export_snapshot">Archive snapshot</option>
+            </select>
+          </div>
+          <div id="condField1Wrap" class="field">
+            <label id="condField1Label" for="prioritySelect">Priority</label>
+            <select id="prioritySelect">
+              <option value="low">Low</option>
+              <option value="medium" selected>Medium</option>
+              <option value="high">High</option>
+              <option value="critical">Critical</option>
+            </select>
+            <input id="campaignNameInput" class="hidden" type="text" placeholder="q4-winback-2026">
+            <select id="approvalStatusSelect" class="hidden">
+              <option value="approved">Approved</option>
+              <option value="approved_with_conditions">Approved with conditions</option>
+              <option value="rejected">Rejected</option>
+            </select>
+            <input id="snapshotLabelInput" class="hidden" type="text" placeholder="weekly-orders-snapshot">
+          </div>
+          <div id="condField2Wrap" class="field">
+            <label id="condField2Label" for="assigneeInput">Assignee (optional)</label>
+            <input id="assigneeInput" type="text" placeholder="ops-team@example.com">
+            <select id="channelSelect" class="hidden">
+              <option value="email">Email</option>
+              <option value="sms">SMS</option>
+              <option value="push">Push notification</option>
+              <option value="crm">CRM sync</option>
+            </select>
+          </div>
+        </div>
+        <div class="field">
+          <label for="batchNotesInput">Form: Notes</label>
+          <input id="batchNotesInput" type="text" placeholder="Triggered from /docs tester">
+        </div>
+      </div>
+
+      <div id="legacyFormSection" class="grid-2 hidden">
         <div class="field">
           <label for="categorySelect">Form: Category</label>
           <select id="categorySelect">
@@ -145,7 +308,7 @@
 
     <section class="card">
       <div class="card-header">
-        <h2>3. OpenAPI Endpoints Reference</h2>
+        <h2>4. OpenAPI Endpoints Reference</h2>
         <span id="specVersionBadge" class="badge badge-neutral">OpenAPI</span>
       </div>
       <div id="endpointsContainer" class="endpoints-list"></div>

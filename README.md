@@ -1,25 +1,35 @@
-# Looker BigQuery Cell Action Hub
+# Looker BigQuery Action Hub
 
-A small Python Looker Action Hub that adds a cell-level action for saving a
-selected Looker field value, along with a custom form response, to BigQuery.
+A lightweight Python (Flask) Looker Action Hub supporting cell-level and
+query-level write-back to BigQuery, plus an interactive tester and live batch
+inspector at `/docs`.
 
-## What it does
+## Actions
 
-- Appears on fields tagged `bigquery_write`.
-- Shows a form with a category dropdown and optional notes.
-- Inserts one row per action into a BigQuery table.
-- Also exposes a query-level action that stores Looker's generated SQL from
-  the `json_detail` attachment, one row per Explore query.
-- Uses Application Default Credentials (ADC); it does not collect Google
-  service-account credentials in Looker.
+| Action name | Type | Delivery | Formats | Purpose |
+| --- | --- | --- | --- | --- |
+| `bigquery_cell_capture` | `cell` | `push` | — | Save a single cell (tagged `bigquery_write`) + form to BigQuery. |
+| `bigquery_query_sql_capture` | `query` | `push` | `json_detail` | Save only the generated SQL for an Explore query. |
+| `bigquery_query_batch_action` | `query` | `push` | `json_detail`, `json`, `csv` | Save full query result rows + interactive form inputs and metadata. |
+| `bigquery_query_stream_action` | `query` | `url` | `csv`, `json`, `json_detail` | Fetch Looker's one-time `download_url` (supports *All Results*) and save rows. |
 
-## Configure BigQuery
+Both `bigquery_query_batch_action` and `bigquery_query_stream_action` serve an
+interactive `/form` whose fields adapt to `action_type`:
 
-Create a table with this schema (or adapt `build_row` in `app.py` to match an
-existing table):
+- `flag_for_review` → `priority`, optional `assignee`
+- `launch_campaign` → `campaign_name`, `channel`
+- `approve_batch` → `approval_status`
+- `export_snapshot` → `snapshot_label`
+
+All actions authenticate with Looker's `Authorization: Token token="<ACTION_HUB_TOKEN>"`
+header and use Application Default Credentials (ADC) to write to BigQuery.
+
+## BigQuery tables
+
+### Legacy cell / SQL table
 
 ```sql
-CREATE TABLE `your-project.your_dataset.looker_cell_actions` (
+CREATE TABLE IF NOT EXISTS `your-project.your_dataset.looker_cell_actions` (
   inserted_at TIMESTAMP NOT NULL,
   field_value STRING,
   generated_sql STRING,
@@ -30,103 +40,88 @@ CREATE TABLE `your-project.your_dataset.looker_cell_actions` (
 );
 ```
 
-If the table already exists, add the `looker_user_id` column before deploying:
+### Query-result action tables
 
 ```sql
-ALTER TABLE `your-project.your_dataset.looker_cell_actions`
-ADD COLUMN IF NOT EXISTS looker_user_id STRING;
+CREATE TABLE IF NOT EXISTS `your-project.your_dataset.query_action_batches` (
+  batch_id STRING NOT NULL,
+  executed_at TIMESTAMP NOT NULL,
+  action_name STRING NOT NULL,
+  delivery_mode STRING NOT NULL,
+  action_type STRING NOT NULL,
+  form_params_json STRING,
+  actor_email STRING,
+  actor_id STRING,
+  looker_instance STRING,
+  scheduled_plan_id STRING,
+  scheduled_plan_title STRING,
+  content_type STRING,
+  content_url STRING,
+  query_id STRING,
+  model STRING,
+  explore STRING,
+  filters_json STRING,
+  fields_json STRING,
+  generated_sql STRING,
+  attachment_format STRING,
+  row_count INT64 NOT NULL,
+  rows_inserted INT64 NOT NULL,
+  rows_truncated BOOL NOT NULL,
+  status STRING NOT NULL
+)
+PARTITION BY DATE(executed_at)
+CLUSTER BY action_name, action_type;
+
+CREATE TABLE IF NOT EXISTS `your-project.your_dataset.query_action_rows` (
+  batch_id STRING NOT NULL,
+  row_index INT64 NOT NULL,
+  executed_at TIMESTAMP NOT NULL,
+  action_name STRING NOT NULL,
+  action_type STRING NOT NULL,
+  actor_email STRING,
+  row_data_json STRING NOT NULL,
+  row_rendered_json STRING,
+  tagged_fields_json STRING
+)
+PARTITION BY DATE(executed_at)
+CLUSTER BY batch_id, action_type;
 ```
 
-Grant the identity used by the action service permission to insert rows into
-the dataset, such as BigQuery Data Editor. For local development, authenticate
-with `gcloud auth application-default login`. In a cloud deployment, prefer
-the platform's attached service account or workload identity over a key file.
+## Environment variables
+
+- `ACTION_HUB_BASE_URL` *(required)*: Public HTTPS base URL of the hub (no trailing slash).
+- `ACTION_HUB_TOKEN` *(required)*: Shared secret mounted from Secret Manager; matched against `Authorization: Token token="..."`.
+- `ACTION_HUB_LABEL`: Display label shown in Looker Admin > Actions.
+- `ALLOWED_LOOKER_HOST`: Comma-separated allowlist of Looker hostnames permitted for `bigquery_query_stream_action` `download_url` fetches (HTTPS only; fails closed when unset).
+- `DEFAULT_BQ_PROJECT`, `DEFAULT_BQ_DATASET`, `DEFAULT_BQ_BATCHES_TABLE`, `DEFAULT_BQ_ROWS_TABLE`: Optional table coordinates used by the token-gated `/api/batches` inspector to merge persisted BigQuery rows (via `tabledata.list`, no `bigquery.jobUser` required) with the live in-memory cache.
+- `MAX_QUERY_ACTION_ROWS`: Max rows written per batch (default `5000`).
+- `RATE_LIMIT_PER_MINUTE`: Per-IP sliding-window limit (default `120`).
 
 ## Run locally
 
-Requires Python 3.10 or later.
-
 ```sh
-python -m venv .venv
+python3 -m venv .venv
 source .venv/bin/activate
-python -m pip install -r requirements.txt
+python3 -m pip install -r requirements.txt
 export ACTION_HUB_BASE_URL="https://your-public-host.example"
 export ACTION_HUB_TOKEN="replace-with-a-long-random-token"
-python app.py
+export ALLOWED_LOOKER_HOST="your-instance.looker.app"
+python3 app.py
 ```
-
-`ACTION_HUB_BASE_URL` must be the externally reachable HTTPS URL of the hub,
-without a trailing slash. Looker requires a trusted HTTPS connection.
-
-For production, run with a WSGI server such as:
-
-```sh
-gunicorn --bind "0.0.0.0:${PORT:-8080}" app:app
-```
-
-## Cloud Logging request diagnostics
-
-The service logs JSON-encoded diagnostics for Looker form and execute requests
-at `INFO` level. The payload includes non-secret request fields, including SQL
-and submitted cell/form values. Authorization and cookie headers are not
-logged; payload fields that look like credentials, tokens, OAuth state, or
-signatures are redacted. JSON-encoded strings inside the payload are also
-checked for sensitive fields. Payload previews are capped at 180 KiB.
-
-Cloud Run forwards these application logs to Cloud Logging. For example:
-
-```sh
-gcloud run services logs read SERVICE \
-  --project=PROJECT_ID \
-  --region=REGION \
-  --freshness=1h
-```
-
-Because request logs can contain SQL and business data, restrict Cloud Logging
-access and retention to the appropriate operators.
-
-When adding the hub in Looker under **Admin > Actions**, use
-`ACTION_HUB_BASE_URL` as the hub URL and enter the exact value of
-`ACTION_HUB_TOKEN` as its authorization token. The service expects Looker's
-standard `Authorization: Token token="..."` header. Keep the token secret.
-
-After adding the hub, configure the required **BigQuery project ID**,
-**BigQuery dataset ID**, and **BigQuery table ID** parameters (and map
-**Looker user ID** to Looker's built-in `id` user attribute) for each action
-in Looker. The cell action continues to write the selected value;
-**Save Explore SQL to BigQuery** is a query-level action that writes the SQL
-with `field_value` left `NULL`.
-
-## Tag fields in LookML
-
-Add the required tag to each field where the cell action should appear:
-
-```lookml
-dimension: customer_id {
-  type: string
-  sql: ${TABLE}.customer_id ;;
-  tags: ["bigquery_write"]
-}
-```
-
-## Customize the form and table row
-
-Edit `CATEGORY_OPTIONS` and `get_form_fields` in `app.py` to change the
-category choices or form fields. Update `build_row` and the table schema above
-to change what is inserted. Form values arrive as strings in Looker's
-`form_params`. The query-level action requires Looker's `json_detail` format,
-which contains the generated SQL.
 
 ## Verify
 
-Run the unit tests with:
-
 ```sh
-python -m unittest discover -s tests
+python3 -m unittest discover -s tests
 ```
 
-The service also exposes an unauthenticated `GET /health` endpoint for
-deployment health checks, plus `GET /docs` and `GET /openapi.json` for an
-interactive API explorer and query/cell tester (which still requires entering
-`ACTION_HUB_TOKEN` to invoke Action API endpoints). Action API endpoints require
-the configured token.
+## Endpoints
+
+- `GET /` — redirects to `/docs` (public).
+- `GET /health` — health check (public).
+- `GET /docs` — interactive tester, live query action inspector, and OpenAPI docs (public shell; API calls require `ACTION_HUB_TOKEN`, kept in browser memory only).
+- `GET /openapi.json` — OpenAPI 3.0.3 spec (public).
+- `POST /` — Looker Action Hub discovery (token required).
+- `POST /actions/<action_name>/form` — dynamic form schema (token required).
+- `POST /actions/<action_name>/execute` — execute action (token required).
+- `GET /api/batches` and `GET /api/batches/<batch_id>` — recent query action batches and row previews (token required).
